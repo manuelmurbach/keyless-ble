@@ -22,6 +22,13 @@
   #err { color: #c62828; white-space: pre-wrap; }
   section h2 { display: flex; justify-content: space-between; align-items: center; }
   button.small { font-size: .85em; padding: 4px 10px; }
+  .btns { display: flex; gap: 8px; padding: 8px 12px; }
+  .btns button { flex: 1; }
+  button.warn { background: #9e3b3b; }
+  .hint { color: var(--muted); font-size: .85em; padding: 6px 12px 0; }
+  input[type=range] { width: 150px; vertical-align: middle; }
+  input[type=checkbox] { width: 22px; height: 22px; vertical-align: middle; }
+  #tests h2 + .hint { padding-top: 6px; }
   .ev { display: flex; gap: 12px; padding: 5px 12px; }
   .ev:nth-child(odd) { background: #7f7f7f12; }
   .ev .t { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -33,14 +40,32 @@
 <div id="state">Nicht verbunden</div>
 <div id="err"></div>
 <section><h2>Status</h2><div id="status"></div></section>
+<section id="tests"><h2>Test functionality</h2>
+  <div class="hint">Beim ersten Befehl fragt das Gerät nach dem 6-stelligen Code (Kopplung).</div>
+  <div class="btns"><button data-cmd="card_on">Keycard on</button><button data-cmd="card_off">Keycard off</button></div>
+  <div class="btns"><button data-cmd="unlock">Unlock</button><button data-cmd="lock">Lock</button></div>
+  <div class="row"><span>Unlock servo travel</span><span><input type="range" id="unlock_travel" min="-100" max="100" step="1"> <b id="unlock_travel_v"></b> %</span></div>
+  <div class="row"><span>Lock servo travel</span><span><input type="range" id="lock_travel" min="-100" max="100" step="1"> <b id="lock_travel_v"></b> %</span></div>
+  <div class="row"><span>Press time</span><span><input type="range" id="press_ms" min="100" max="2000" step="50"> <b id="press_ms_v"></b> ms</span></div>
+  <div class="row"><span>Servo power (MOSFET)</span><span><input type="checkbox" id="servo_power"></span></div>
+  <h2>Test Bluetooth</h2>
+  <div class="row"><span>Scan 90 % (test, 30 min)</span><span><input type="checkbox" id="scan_test"></span></div>
+  <div class="row"><span>Scan mode</span><span id="t_scan">-</span></div>
+  <div class="row"><span>iPhone packets per 20 s</span><span id="t_packets">-</span></div>
+  <div class="row"><span>iPhone packet gap</span><span id="t_gaps">-</span></div>
+  <div class="btns"><button data-cmd="restart" class="warn">Restart</button></div>
+</section>
 <section><h2>Events (neueste zuerst) <button id="reload" class="small">Alle neu laden</button></h2><div id="events"></div></section>
 
 <script>
 const SVC = "4b4c4553-0000-4000-8000-000000000001";
 const CH_STATUS = "4b4c4553-0000-4000-8000-000000000002";
 const CH_EVENTS = "4b4c4553-0000-4000-8000-000000000003";
+const CH_TESTS = "4b4c4553-0000-4000-8000-000000000004";
+const CH_CMD = "4b4c4553-0000-4000-8000-000000000005";
 const $ = id => document.getElementById(id);
-let device = null, chStatus = null, chEvents = null, timer = null, busy = false;
+let device = null, chStatus = null, chEvents = null, chTests = null, chCmd = null, timer = null, busy = false;
+let editing = null;       // slider being moved: don't overwrite it from the XIAO
 let events = [];          // {t: ms epoch or null, text}, newest first
 const PAGE = 7;
 const enc = new TextEncoder();
@@ -125,11 +150,47 @@ function renderEvents() {
   }
 }
 
+function renderTests(text) {
+  const v = {};
+  for (const line of text.split("\n")) { const i = line.indexOf("="); if (i > 0) v[line.slice(0, i)] = line.slice(i + 1); }
+  for (const k of ["unlock_travel", "lock_travel", "press_ms"]) {
+    if (v[k] === undefined || editing === k) continue;
+    $(k).value = v[k]; $(k + "_v").textContent = v[k];
+  }
+  for (const k of ["servo_power", "scan_test"]) if (v[k] !== undefined) $(k).checked = v[k] === "1";
+  $("t_scan").textContent = v.scan ?? "-";
+  $("t_packets").textContent = v.packets_20s ?? "-";
+  $("t_gaps").textContent = v.gaps ?? "-";
+}
+
+async function send(cmd) {
+  if (!chCmd) { showError("Nicht verbunden"); return; }
+  // wait for a running read, then write (the first write asks for pairing)
+  while (busy) await new Promise(r => setTimeout(r, 100));
+  busy = true;
+  try { await chCmd.writeValue(enc.encode(cmd)); showError(""); }
+  catch (e) { showError("Befehl nicht gesendet: " + (e.message || e) + "\n(Kopplung abgelehnt oder Code falsch?)"); }
+  busy = false;
+  setTimeout(poll, 300);
+}
+
+document.querySelectorAll("button[data-cmd]").forEach(b => b.onclick = () => {
+  const c = b.dataset.cmd;
+  if (c === "restart" && !confirm("XIAO neu starten?")) return;
+  send(c);
+});
+for (const k of ["unlock_travel", "lock_travel", "press_ms"]) {
+  $(k).oninput = () => { editing = k; $(k + "_v").textContent = $(k).value; };
+  $(k).onchange = () => { send(k + "=" + $(k).value); editing = null; };
+}
+for (const k of ["servo_power", "scan_test"]) $(k).onchange = () => send(k + "=" + ($(k).checked ? 1 : 0));
+
 async function poll() {
   if (busy || !chStatus) return;
   busy = true;
   try {
     renderStatus(dec.decode(await chStatus.readValue()));
+    if (chTests) renderTests(dec.decode(await chTests.readValue()));
     mergeNewest(parsePage(dec.decode(await chEvents.readValue())));
     setState("Verbunden · " + new Date().toLocaleTimeString(), true);
     showError("");
@@ -143,6 +204,8 @@ async function connectGatt() {
   const svc = await server.getPrimaryService(SVC);
   chStatus = await svc.getCharacteristic(CH_STATUS);
   chEvents = await svc.getCharacteristic(CH_EVENTS);
+  chTests = await svc.getCharacteristic(CH_TESTS);
+  chCmd = await svc.getCharacteristic(CH_CMD);
   setState("Lade Events …");
   busy = true;
   try { await loadAll(); } finally { busy = false; }
@@ -152,7 +215,7 @@ async function connectGatt() {
 }
 
 async function reconnect() {
-  chStatus = chEvents = null;
+  chStatus = chEvents = chTests = chCmd = null;
   clearInterval(timer);
   setState("Verbindung verloren, verbinde neu …");
   for (let i = 0; i < 5 && device; i++) {
