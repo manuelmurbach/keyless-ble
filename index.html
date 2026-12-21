@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keyless</title>
+<style>
+  :root { color-scheme: light dark; --ok: #2e7d32; --muted: #7f7f7f; }
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 0; padding: 16px; max-width: 640px; margin-inline: auto; }
+  h1 { font-size: 1.4em; margin: 0 0 12px; }
+  button { font: inherit; font-size: 1.05em; padding: 10px 18px; border-radius: 10px; border: 0; background: #3f6fa0; color: #fff; }
+  button:disabled { opacity: .5; }
+  #state { margin: 10px 0 16px; color: var(--muted); }
+  #state.ok { color: var(--ok); }
+  section { border: 2px solid #7f7f7f4d; border-radius: 12px; margin-bottom: 14px; overflow: hidden; }
+  section h2 { font-size: 1em; font-weight: 600; margin: 0; padding: 8px 12px; background: #7f7f7f26; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; }
+  .row:nth-child(odd) { background: #7f7f7f12; }
+  .row span:first-child { color: var(--muted); white-space: nowrap; }
+  .row span:last-child { text-align: right; }
+  pre { margin: 0; padding: 8px 12px; white-space: pre-wrap; font: inherit; line-height: 1.5; }
+  #err { color: #c62828; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>Keyless</h1>
+<button id="connect">Verbinden</button>
+<div id="state">Nicht verbunden</div>
+<div id="err"></div>
+<section><h2>Status</h2><div id="status"></div></section>
+<section><h2>Events (neueste zuerst)</h2><pre id="events">-</pre></section>
+
+<script>
+const SVC = "4b4c4553-0000-4000-8000-000000000001";
+const CH_STATUS = "4b4c4553-0000-4000-8000-000000000002";
+const CH_EVENTS = "4b4c4553-0000-4000-8000-000000000003";
+const $ = id => document.getElementById(id);
+let device = null, chStatus = null, chEvents = null, timer = null, busy = false;
+
+function setState(text, ok) { $("state").textContent = text; $("state").className = ok ? "ok" : ""; }
+function showError(e) { $("err").textContent = e ? String(e.message || e) : ""; }
+
+function renderStatus(text) {
+  const box = $("status");
+  box.innerHTML = "";
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    const i = line.indexOf(":");
+    const row = document.createElement("div");
+    row.className = "row";
+    const k = document.createElement("span"), v = document.createElement("span");
+    k.textContent = i > 0 ? line.slice(0, i) : "";
+    v.textContent = i > 0 ? line.slice(i + 1).trim() : line;
+    row.append(k, v);
+    box.append(row);
+  }
+}
+
+const dec = new TextDecoder();
+async function poll() {
+  if (busy || !chStatus) return;
+  busy = true;
+  try {
+    renderStatus(dec.decode(await chStatus.readValue()));
+    $("events").textContent = dec.decode(await chEvents.readValue());
+    setState("Verbunden · " + new Date().toLocaleTimeString(), true);
+    showError("");
+  } catch (e) { showError(e); }
+  busy = false;
+}
+
+async function connectGatt() {
+  setState("Verbinde …");
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(SVC);
+  chStatus = await svc.getCharacteristic(CH_STATUS);
+  chEvents = await svc.getCharacteristic(CH_EVENTS);
+  await poll();
+  clearInterval(timer);
+  timer = setInterval(poll, 2000);
+}
+
+async function reconnect() {
+  chStatus = chEvents = null;
+  clearInterval(timer);
+  setState("Verbindung verloren, verbinde neu …");
+  for (let i = 0; i < 5 && device; i++) {
+    try { await connectGatt(); return; } catch (e) { await new Promise(r => setTimeout(r, 2000)); }
+  }
+  setState("Nicht verbunden");
+  $("connect").disabled = false;
+}
+
+$("connect").onclick = async () => {
+  showError("");
+  if (!navigator.bluetooth) {
+    showError("Dieser Browser kann kein Bluetooth. Mac/Android: Chrome oder Edge. iPhone: Bluefy.");
+    return;
+  }
+  try {
+    $("connect").disabled = true;
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
+    device.addEventListener("gattserverdisconnected", reconnect);
+    await connectGatt();
+  } catch (e) {
+    showError(e);
+    setState("Nicht verbunden");
+    $("connect").disabled = false;
+  }
+};
+</script>
+</body>
+</html>
