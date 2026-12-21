@@ -20,6 +20,11 @@
   .row span:last-child { text-align: right; }
   pre { margin: 0; padding: 8px 12px; white-space: pre-wrap; font: inherit; line-height: 1.5; }
   #err { color: #c62828; white-space: pre-wrap; }
+  section h2 { display: flex; justify-content: space-between; align-items: center; }
+  button.small { font-size: .85em; padding: 4px 10px; }
+  .ev { display: flex; gap: 12px; padding: 5px 12px; }
+  .ev:nth-child(odd) { background: #7f7f7f12; }
+  .ev .t { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -28,7 +33,7 @@
 <div id="state">Nicht verbunden</div>
 <div id="err"></div>
 <section><h2>Status</h2><div id="status"></div></section>
-<section><h2>Events (neueste zuerst)</h2><pre id="events">-</pre></section>
+<section><h2>Events (neueste zuerst) <button id="reload" class="small">Alle neu laden</button></h2><div id="events"></div></section>
 
 <script>
 const SVC = "4b4c4553-0000-4000-8000-000000000001";
@@ -36,6 +41,9 @@ const CH_STATUS = "4b4c4553-0000-4000-8000-000000000002";
 const CH_EVENTS = "4b4c4553-0000-4000-8000-000000000003";
 const $ = id => document.getElementById(id);
 let device = null, chStatus = null, chEvents = null, timer = null, busy = false;
+let events = [];          // {t: ms epoch or null, text}, newest first
+const PAGE = 7;
+const enc = new TextEncoder();
 
 function setState(text, ok) { $("state").textContent = text; $("state").className = ok ? "ok" : ""; }
 function showError(e) { $("err").textContent = e ? String(e.message || e) : ""; }
@@ -57,12 +65,72 @@ function renderStatus(text) {
 }
 
 const dec = new TextDecoder();
+function parsePage(text) {
+  const now = Date.now(), out = [];
+  for (const line of text.split("\n")) {
+    const i = line.indexOf("|");
+    if (i < 0) continue;
+    const ago = parseInt(line.slice(0, i), 10);
+    out.push({ t: ago >= 0 ? now - ago * 1000 : null, text: line.slice(i + 1) });
+  }
+  return out;
+}
+
+async function readPage(from) {
+  await chEvents.writeValue(enc.encode(String(from)));
+  return parsePage(dec.decode(await chEvents.readValue()));
+}
+
+async function loadAll() {
+  const all = [];
+  for (let from = 0; from < 100; from += PAGE) {
+    const p = await readPage(from);
+    all.push(...p);
+    if (p.length < PAGE) break;
+  }
+  await chEvents.writeValue(enc.encode("0"));   // back to the newest page
+  events = all;
+  renderEvents();
+}
+
+// newest page read every 2 s: add events that are not in the list yet
+function mergeNewest(page) {
+  const fresh = [];
+  for (const e of page) {
+    const known = events.some(k => k.text === e.text && k.t !== null && e.t !== null && Math.abs(k.t - e.t) < 5000);
+    if (!known) fresh.push(e);
+  }
+  if (fresh.length) { events = fresh.concat(events).slice(0, 100); renderEvents(); }
+}
+
+const pad = n => String(n).padStart(2, "0");
+function fmt(t) {
+  if (t === null) return "Zeit unbekannt";
+  const d = new Date(t), today = new Date();
+  const hms = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return d.toDateString() === today.toDateString() ? hms : `${pad(d.getDate())}.${pad(d.getMonth() + 1)}. ${hms}`;
+}
+
+function renderEvents() {
+  const box = $("events");
+  box.innerHTML = "";
+  if (!events.length) { box.textContent = "-"; return; }
+  for (const e of events) {
+    const row = document.createElement("div");
+    row.className = "ev";
+    const t = document.createElement("span"), x = document.createElement("span");
+    t.className = "t"; t.textContent = fmt(e.t); x.textContent = e.text;
+    row.append(t, x);
+    box.append(row);
+  }
+}
+
 async function poll() {
   if (busy || !chStatus) return;
   busy = true;
   try {
     renderStatus(dec.decode(await chStatus.readValue()));
-    $("events").textContent = dec.decode(await chEvents.readValue());
+    mergeNewest(parsePage(dec.decode(await chEvents.readValue())));
     setState("Verbunden · " + new Date().toLocaleTimeString(), true);
     showError("");
   } catch (e) { showError(e); }
@@ -75,6 +143,9 @@ async function connectGatt() {
   const svc = await server.getPrimaryService(SVC);
   chStatus = await svc.getCharacteristic(CH_STATUS);
   chEvents = await svc.getCharacteristic(CH_EVENTS);
+  setState("Lade Events …");
+  busy = true;
+  try { await loadAll(); } finally { busy = false; }
   await poll();
   clearInterval(timer);
   timer = setInterval(poll, 2000);
@@ -90,6 +161,13 @@ async function reconnect() {
   setState("Nicht verbunden");
   $("connect").disabled = false;
 }
+
+$("reload").onclick = async () => {
+  if (!chEvents || busy) return;
+  busy = true;
+  try { await loadAll(); showError(""); } catch (e) { showError(e); }
+  busy = false;
+};
 
 $("connect").onclick = async () => {
   showError("");
